@@ -7,39 +7,48 @@ Usage: bash tools/build.sh [all|prepare|sof|ko|app|package] [OPTIONS]
 
 Default: all = prepare dependencies, compile SOF + HPS packaging, build KO,
 build application, then create dist/llama2-agilex5-board.zip.
-Run the complete flow in WSL with Windows Quartus 25.1.1 installed.
+Run the complete flow in MSYS2 or WSL with Windows Quartus 25.1.1 installed.
 Linux also supports prepare, ko, app and package.
 
-  --quartus-root DIR  Quartus directory (default: /mnt/c/altera_pro/25.1.1/quartus)
+  --quartus-root DIR  Quartus directory (MSYS2: /c/altera_pro/25.1.1/quartus;
+                     WSL: /mnt/c/altera_pro/25.1.1/quartus)
   --toolchain-bin DIR Existing compiler bin directory; skips default compiler download
   --kdir DIR          Existing kernel tree; skips default kernel download
   --cross-prefix TEXT Compiler prefix (default: aarch64-none-linux-gnu-)
-  --deps-dir DIR      External dependency directory (default: ../llama2-agilex5-download-cache)
+  --deps-dir DIR      Dependency directory (default: archive/)
   --jobs COUNT        Kernel build parallelism (default: 4)
   --model FILE        FP32 stories15M.bin (default: models/stories15M.bin)
   --tokenizer FILE    tokenizer.bin (default: models/tokenizer.bin)
   --help             Show help
 
-archive/config.gz is a versioned project input. The compiler and Linux kernel
-archives are external dependencies; missing archives are downloaded with curl,
-SHA256 checked and extracted under the dependency directory by default.
+archive/config.gz is a versioned project input. Compiler and Linux kernel
+archives are read from archive/ by default; missing archives are downloaded
+with curl, SHA256 checked and extracted under the dependency directory.
 package requires receipts from successful sof, ko and app commands.
 No board programming, SSH, service changes or Git operations are performed.
 Environment: QUARTUS_ROOTDIR, TOOLCHAIN_BIN, CROSS_COMPILE, KDIR, LLAMA_DEPS_DIR,
 BUILD_JOBS. Explicit command-line options override environment settings.
-SOF/KO together require a Linux-hosted compiler inside WSL; app alone also
-supports the Windows compiler through the existing build_sw.sh detection.
+MSYS2 uses native host tools and Windows Arm GCC (no WSL).
+MSYS2 prerequisites: pacman -S --needed gcc python make bison flex bc
+  diffutils cpio openssl-devel tar curl util-linux
 USAGE
 }
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 target=all
 if (($#)) && [[ "$1" != -* ]]; then target=$1; shift; fi
-quartus_root=${QUARTUS_ROOTDIR:-/mnt/c/altera_pro/25.1.1/quartus}
+case "$(uname -s)" in
+    MSYS*|MINGW*) host=msys; windows_drive=/c ;;
+    Linux*) host=linux; windows_drive=/mnt/c ;;
+    *) printf 'Supported hosts: MSYS2, WSL and Linux.\n' >&2; exit 2 ;;
+esac
+quartus_root=${QUARTUS_ROOTDIR:-$windows_drive/altera_pro/25.1.1/quartus}
+python_command=${PYTHON:-python3}
+if [[ "$host" == msys ]]; then python_command=/usr/bin/python3; fi
 toolchain_bin=${TOOLCHAIN_BIN:-}
 kernel_directory=${KDIR:-}
 cross_prefix=${CROSS_COMPILE-aarch64-none-linux-gnu-}
-deps_dir=${LLAMA_DEPS_DIR:-$root/../llama2-agilex5-download-cache}
+deps_dir=${LLAMA_DEPS_DIR:-$root/archive}
 jobs=${BUILD_JOBS:-4}
 model=$root/models/stories15M.bin
 tokenizer=$root/models/tokenizer.bin
@@ -67,8 +76,9 @@ while (($#)); do
 done
 case "$target" in all|prepare|sof|ko|app|package) ;; *) usage >&2; exit 2 ;; esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { printf 'Jobs must be positive.\n' >&2; exit 2; }
-[[ $(uname -s) == Linux* ]] || { printf 'Run this entry in WSL (or Linux for software-only targets).\n' >&2; exit 2; }
-command -v python3 >/dev/null
+command -v "$python_command" >/dev/null || {
+    printf 'Python missing. In MSYS2 install: pacman -S python\n' >&2; exit 2;
+}
 command -v flock >/dev/null
 mkdir -p -- "$root/.build"
 exec 9>"$root/.build/flow.lock"
@@ -77,10 +87,14 @@ flock -n 9 || { printf 'Another unified build owns this project.\n' >&2; exit 1;
 resolve_path() {
     local supplied=$1
     if [[ "$supplied" =~ ^[A-Za-z]:[/\\] ]]; then
-        command -v wslpath >/dev/null || { printf 'Use a Linux path on this host: %s\n' "$supplied" >&2; return 2; }
-        supplied=$(wslpath -u "$supplied")
+        if [[ "$host" == msys ]]; then
+            supplied=$(cygpath -u "$supplied")
+        else
+            command -v wslpath >/dev/null || { printf 'Use a Linux path on this host: %s\n' "$supplied" >&2; return 2; }
+            supplied=$(wslpath -u "$supplied")
+        fi
     fi
-    python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$supplied"
+    "$python_command" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$supplied"
 }
 deps_dir=$(resolve_path "$deps_dir")
 model=$(resolve_path "$model")
@@ -101,8 +115,14 @@ if [[ -n "$toolchain_bin" && ( "$target" == all || "$target" == prepare || "$tar
     }
 fi
 cd -- "$root"
-compiler=${toolchain_bin:-$deps_dir/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu/bin}
-kernel=${kernel_directory:-$deps_dir/linux-socfpga-0fd8341694741e86e61bd570447d32f23a6d63c9}
+toolchain_name=gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu
+if [[ "$host" == msys ]]; then
+    toolchain_name=gcc-arm-11.2-2022.02-mingw-w64-i686-aarch64-none-linux-gnu
+fi
+compiler=${toolchain_bin:-$deps_dir/$toolchain_name/bin}
+kernel_name=linux-socfpga-0fd8341694741e86e61bd570447d32f23a6d63c9
+if [[ "$host" == msys ]]; then kernel_name+=-msys; fi
+kernel=${kernel_directory:-$deps_dir/$kernel_name}
 
 prepare() {
     local component=$1
@@ -118,14 +138,14 @@ prepare() {
             kernel) return 0 ;;
         esac
     fi
-    python3 -B tools/prepare_deps.py --cache-dir "$deps_dir" --component "$component"
+    "$python_command" -B tools/prepare_deps.py --cache-dir "$deps_dir" --component "$component"
 }
-identity_check() { python3 -B tools/update_gemv_build_id.py --check; }
+identity_check() { "$python_command" -B tools/update_gemv_build_id.py --check; }
 build_sof() {
     rm -f -- .build/sof.json
-    bash tools/build_main.sh --quartus-root "$quartus_root"
-    bash tools/build_main.sh --package-hps --quartus-root "$quartus_root"
-    python3 -B tools/package_board.py --stamp sof
+    bash tools/build_main.sh --quartus-root "$quartus_root" --python "$python_command"
+    bash tools/build_main.sh --package-hps --quartus-root "$quartus_root" --python "$python_command"
+    "$python_command" -B tools/package_board.py --stamp sof
 }
 build_ko() {
     rm -f -- .build/ko.json
@@ -133,17 +153,17 @@ build_ko() {
     bash tools/build_sw.sh module --toolchain-bin "$compiler" --cross-prefix "$cross_prefix" \
         --kdir "$kernel" --kernel-config "$root/archive/config.gz" \
         --kernel-release 6.12.11-g0fd834169474 --jobs "$jobs"
-    python3 -B tools/package_board.py --stamp ko
+    "$python_command" -B tools/package_board.py --stamp ko
 }
 build_app() {
     rm -f -- .build/app.json
     identity_check
     bash tools/build_sw.sh app --toolchain-bin "$compiler" --cross-prefix "$cross_prefix"
-    python3 -B tools/package_board.py --stamp app
+    "$python_command" -B tools/package_board.py --stamp app
 }
 package() {
     identity_check
-    python3 -B tools/package_board.py --model "$model" --tokenizer "$tokenizer"
+    "$python_command" -B tools/package_board.py --model "$model" --tokenizer "$tokenizer"
 }
 case "$target" in
     all)

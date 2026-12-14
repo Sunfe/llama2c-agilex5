@@ -28,10 +28,11 @@ __pycache__/
 sw/run_fpga
 models/
 archive/*
+!archive/README.md
 !archive/config.gz
+!archive/cls_classifier64.ko
 .build/
 dist/
 hw/ghrd/tmp-clearbox/
 hw/ghrd/ip/qsys_top/*/
 hw/ghrd/serv_req_info.txt
-README.md

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record successful builds and package only the board's runtime inputs."""
+"""Package board runtime inputs from verified builds or supplied prebuilt files."""
 import argparse
 import hashlib
 import importlib.util
@@ -61,7 +61,8 @@ def source_hashes(target):
         paths.update((ROOT / "sw/kernel").glob("*.inc"))
         paths.update(ROOT / path for path in (
             "sw/classifier64.h", "sw/build_id.h", "sw/Makefile", "sw/kernel/Makefile",
-            "archive/config.gz", "tools/build_sw.sh"))
+            "archive/config.gz", "tools/build_sw.sh", "tools/prepare_msys_kernel.py",
+            "tools/prepare_deps.py", "tools/toolchain_spec.py"))
     return {path.relative_to(ROOT).as_posix(): digest(path) for path in sorted(paths)}
 
 
@@ -127,11 +128,27 @@ Recover/reprogram the FPGA before retrying a failed hardware request.
 """
 
 
-def package(model, tokenizer):
-    builds = verify()
+def package(model, tokenizer, *, prebuilt=False, sof=None, module=None, application=None):
+    builds = None if prebuilt else verify()
+    sof = sof or ROOT / OUTPUTS["sof"][1]
+    module = module or ROOT / OUTPUTS["ko"][0]
+    application = application or ROOT / OUTPUTS["app"][0]
     for path in (model, tokenizer):
         if not path.is_file() or not path.stat().st_size:
             raise RuntimeError("Missing/empty runtime input: {}".format(path))
+    for path in (sof, module, application):
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError("Missing/empty build input: {}".format(path))
+    check_elf(module)
+    check_elf(application)
+    if prebuilt:
+        metadata = module.read_bytes().split(b"\0")
+        if b"name=cls_classifier64" not in metadata:
+            raise RuntimeError("Module must have the internal name cls_classifier64.")
+        releases = [item[len(b"vermagic="):].split()[0] for item in metadata
+                    if item.startswith(b"vermagic=") and item[len(b"vermagic="):].strip()]
+        if releases != [b"6.12.11-g0fd834169474"]:
+            raise RuntimeError("Module must match kernel 6.12.11-g0fd834169474.")
     # This FPGA image has immutable 15M geometry. Reject another checkpoint early.
     with model.open("rb") as source:
         header = source.read(28)
@@ -141,17 +158,26 @@ def package(model, tokenizer):
     files = {
         "run.sh": (ROOT / "run.sh", 0o755),
         "tools/run_board.sh": (ROOT / "tools/run_board.sh", 0o755),
-        "sw/run_fpga": (ROOT / "sw/run_fpga", 0o755),
-        "sw/kernel/cls_classifier64.ko": (ROOT / "sw/kernel/cls_classifier64.ko", 0o644),
+        "sw/run_fpga": (application, 0o755),
+        "sw/kernel/cls_classifier64.ko": (module, 0o644),
         "models/stories15M.bin": (model, 0o644),
         "models/tokenizer.bin": (tokenizer, 0o644),
     }
     manifest = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "build_id": build_id(), "kernel_release": "6.12.11-g0fd834169474",
-        "hardware": builds["sof"],
+        "build_id": build_id() if builds is not None else None,
+        "kernel_release": "6.12.11-g0fd834169474",
+        "hardware": (builds["sof"] if builds is not None else {
+            "file": "golden_top_hps.sof", "sha256": digest(sof),
+        }),
         "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, (path, _) in files.items()},
-        "software_builds": {target: builds[target] for target in ("ko", "app")},
+        "software_builds": ({target: builds[target] for target in ("ko", "app")}
+                            if builds is not None else None),
+        "prebuilt_inputs": prebuilt,
+        "verification": ("Build receipts matched current sources and outputs."
+                         if builds is not None else
+                         "Supplied prebuilt files; source provenance and SOF/KO/app "
+                         "compatibility are not verified by packaging."),
     }
     contents = {name: (path.read_bytes(), mode) for name, (path, mode) in files.items()}
     contents["MANIFEST.json"] = ((json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
@@ -174,14 +200,22 @@ def package(model, tokenizer):
         with zipfile.ZipFile(str(temporary)) as bundle:
             if bundle.testzip() is not None:
                 raise RuntimeError("ZIP integrity check failed")
-        shutil.copy2(str(ROOT / OUTPUTS["sof"][1]), str(dist / "golden_top_hps.sof"))
+        destination_sof = dist / "golden_top_hps.sof"
+        if not destination_sof.exists() or not os.path.samefile(sof, destination_sof):
+            shutil.copy2(str(sof), str(destination_sof))
         os.replace(str(temporary), str(dist / "llama2-agilex5-board.zip"))
     finally:
         temporary.unlink(missing_ok=True)
-    (dist / "SHA256SUMS").write_text("".join("{}  {}\n".format(digest(dist / path), path) for path in ("llama2-agilex5-board.zip", "golden_top_hps.sof")))
+    (dist / "SHA256SUMS").write_bytes(
+        "".join("{}  {}\n".format(digest(dist / path), path)
+                for path in ("llama2-agilex5-board.zip", "golden_top_hps.sof")).encode("ascii")
+    )
     print("Board ZIP: {}".format(dist / "llama2-agilex5-board.zip"))
     print("Program via host JTAG: {}".format(dist / "golden_top_hps.sof"))
-    print("BUILD_ID: {}".format(build_id()))
+    if builds is not None:
+        print("BUILD_ID: {}".format(build_id()))
+    else:
+        print(manifest["verification"])
 
 
 def main():
@@ -189,11 +223,26 @@ def main():
     parser.add_argument("--stamp", choices=tuple(OUTPUTS))
     parser.add_argument("--model", type=Path, default=ROOT / "models/stories15M.bin")
     parser.add_argument("--tokenizer", type=Path, default=ROOT / "models/tokenizer.bin")
+    parser.add_argument("--prebuilt", action="store_true",
+                        help="Package existing SOF, module, and application without build receipts.")
+    parser.add_argument("--sof", type=Path,
+                        help="Prebuilt HPS SOF (default: hw/ghrd/output_files/golden_top_hps.sof).")
+    parser.add_argument("--module", type=Path,
+                        help="Prebuilt KO (default: sw/kernel/cls_classifier64.ko).")
+    parser.add_argument("--app", type=Path,
+                        help="Prebuilt AArch64 application (default: sw/run_fpga).")
     args = parser.parse_args()
+    if (args.sof or args.module or args.app) and not args.prebuilt:
+        parser.error("--sof, --module and --app require --prebuilt")
     if args.stamp:
+        if args.prebuilt:
+            parser.error("--prebuilt cannot be combined with --stamp")
         record(args.stamp)
     else:
-        package(args.model.resolve(), args.tokenizer.resolve())
+        package(args.model.resolve(), args.tokenizer.resolve(), prebuilt=args.prebuilt,
+                sof=args.sof.resolve() if args.sof else None,
+                module=args.module.resolve() if args.module else None,
+                application=args.app.resolve() if args.app else None)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ case "$(uname -s)" in
     MSYS*|MINGW*)
         windows_drive=/c
         path_converter=cygpath
-        python_command=${python_command:-/c/Python315/python.exe}
+        python_command=${python_command:-/usr/bin/python3}
         ;;
     Linux*)
         if ! command -v wslpath >/dev/null 2>&1; then

@@ -7,26 +7,30 @@ Usage: bash tools/build_sw.sh [app|module] [OPTIONS]
 
   --toolchain-bin DIR    Compiler bin directory; overrides archive discovery
   --cross-prefix PREFIX Tool prefix, including the trailing hyphen
-  --kdir DIR            Target kernel tree; defaults to external dependency cache (module)
+  --kdir DIR            Target kernel tree; defaults under archive/ (module)
   --kernel-config FILE  Initial kernel config (.gz or plain); existing .config wins
   --kernel-release TEXT Expected target kernel release (module)
   --jobs COUNT          Parallel jobs for initial kernel build (default: 4)
   --check               Validate tools and paths without building
   --help                Show this help
 
-Default target: app. Detects gcc or gcc.exe, preferring aarch64-none-linux-gnu-
-then aarch64-linux-gnu- on PATH. TOOLCHAIN_BIN, CROSS_COMPILE, KDIR, MAKE,
+Default target: app. Linux/WSL first use the GCC 11.2 toolchain under archive/,
+then detect aarch64-none-linux-gnu- or aarch64-linux-gnu- on PATH.
+TOOLCHAIN_BIN, CROSS_COMPILE, LLAMA_DEPS_DIR, KDIR, MAKE,
 KERNEL_CONFIG, KERNEL_RELEASE and BUILD_JOBS are supported.
 An explicitly empty CROSS_COMPILE selects native gcc.
 Applications support Linux, WSL and MSYS2, including Windows Arm GNU tools.
-Modules require Linux build tools and a Linux compiler. MSYS2 forwards module
-builds to the default WSL distribution; Linux toolchain paths then refer to WSL.
-Module defaults under the external dependency directory:
+MSYS2 builds modules locally using /usr/bin/gcc for host tools and Windows Arm
+GCC for target code. It never invokes WSL. Install native host prerequisites:
+  pacman -S --needed gcc python make bison flex bc diffutils cpio openssl-devel
+The pinned kernel receives MSYS2 host-tool fixes; target code/config is unchanged.
+Defaults under archive/ (or LLAMA_DEPS_DIR):
   gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu/bin
-  linux-socfpga-0fd8341694741e86e61bd570447d32f23a6d63c9
+  linux-socfpga-0fd8341694741e86e61bd570447d32f23a6d63c9 (MSYS2 adds -msys)
 Project archive/config.gz is imported only if the default kernel tree has no .config.
   Expected kernel release: 6.12.11-g0fd834169474
-The matching toolchain .tar.xz is extracted there on first module build.
+Linux defaults to the .tar.xz toolchain; MSYS2 defaults to the matching
+mingw-w64-i686 toolchain from a .zip archive.
 Missing kernel build outputs trigger olddefconfig and an Image/modules build.
 --check never extracts, imports configs or builds. Explicit options win.
 This script does not update BUILD_ID, install dependencies or access the board.
@@ -89,45 +93,6 @@ case "$(uname -s)" in
 esac
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 
-to_wsl_path() {
-    local windows_path=$1
-    local converted
-    if [[ "$windows_path" =~ ^/[A-Za-z]/ ]]; then
-        windows_path=$(cygpath -w "$windows_path")
-    fi
-    if [[ "$windows_path" =~ ^[A-Za-z]:[/\\] ]]; then
-        converted=$(MSYS2_ARG_CONV_EXCL='*' wsl.exe --exec wslpath -u "$windows_path")
-        printf '%s\n' "${converted//$'\r'/}"
-    else
-        printf '%s\n' "$windows_path"
-    fi
-}
-
-if [[ "$host" == msys && "$target" == module ]]; then
-    command -v wsl.exe >/dev/null 2>&1 || fail 'Module builds from MSYS2 require WSL; install a Linux build environment.'
-    script_path=$(to_wsl_path "$(cygpath -w "$project_root/tools/build_sw.sh")")
-    forwarded=(module)
-    if [[ -n "$toolchain_bin" ]]; then
-        forwarded+=(--toolchain-bin "$(to_wsl_path "$toolchain_bin")")
-    fi
-    if [[ -n "$prefix_set" ]]; then
-        forwarded+=(--cross-prefix "$(to_wsl_path "$cross_prefix")")
-    fi
-    if [[ -n "$kernel_directory" ]]; then
-        forwarded+=(--kdir "$(to_wsl_path "$kernel_directory")")
-    fi
-    if [[ -n "$kernel_config" ]]; then
-        forwarded+=(--kernel-config "$(to_wsl_path "$kernel_config")")
-    fi
-    if [[ -n "$expected_kernel_release" ]]; then
-        forwarded+=(--kernel-release "$expected_kernel_release")
-    fi
-    forwarded+=(--jobs "$build_jobs")
-    if [[ "$check_only" == true ]]; then forwarded+=(--check); fi
-    printf 'Host: MSYS2 -> WSL (default distribution)\n'
-    exec env MSYS2_ARG_CONV_EXCL='*' wsl.exe --exec bash "$script_path" "${forwarded[@]}"
-fi
-
 shell_path() {
     local supplied_path=$1
     if [[ "$supplied_path" =~ ^[A-Za-z]:[/\\] ]]; then
@@ -141,30 +106,43 @@ shell_path() {
     fi
 }
 
+archive_root=${LLAMA_DEPS_DIR:-$project_root/archive}
+archive_root=$(shell_path "$archive_root")
+archive_root=$(cd -- "$archive_root" 2>/dev/null && pwd -P || printf '%s\n' "$archive_root")
+project_archive_root=$project_root/archive
+archive_toolchain=$archive_root/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu
+if [[ "$host" == msys ]]; then
+    archive_toolchain=$archive_root/gcc-arm-11.2-2022.02-mingw-w64-i686-aarch64-none-linux-gnu
+    if [[ -z "$toolchain_bin" && ( -z "$prefix_set" || "$cross_prefix" == aarch64-none-linux-gnu- ) ]]; then
+        if [[ ! -d "$archive_toolchain/bin" && -f "$archive_toolchain.zip" ]]; then
+            [[ "$check_only" == false ]] || fail 'Extract the Windows toolchain first: /usr/bin/python3 -B tools/prepare_deps.py --component toolchain'
+            /usr/bin/python3 -B "$project_root/tools/prepare_deps.py" --cache-dir "$archive_root" --component toolchain
+        fi
+        if [[ -d "$archive_toolchain/bin" ]]; then toolchain_bin=$archive_toolchain/bin; fi
+    fi
+fi
 if [[ "$target" == module ]]; then
-    archive_root=${LLAMA_DEPS_DIR:-$project_root/../llama2-agilex5-download-cache}
-    archive_root=$(shell_path "$archive_root")
-    archive_root=$(cd -- "$archive_root" 2>/dev/null && pwd -P || printf '%s\n' "$archive_root")
-    project_archive_root=$project_root/archive
-    archive_toolchain=$archive_root/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu
     default_kernel_directory=$archive_root/linux-socfpga-0fd8341694741e86e61bd570447d32f23a6d63c9
+    if [[ "$host" == msys ]]; then default_kernel_directory+=-msys; fi
     if [[ -z "$kernel_directory" ]]; then
         kernel_directory=$default_kernel_directory
     fi
-    if [[ -z "$toolchain_bin" && ( -z "$prefix_set" || "$cross_prefix" == aarch64-none-linux-gnu- ) ]]; then
-        if [[ -d "$archive_toolchain" ]]; then
-            toolchain_bin=$archive_toolchain/bin
-        elif [[ -f "$archive_toolchain.tar.xz" ]]; then
-            if [[ "$check_only" == true ]]; then
-                printf 'Toolchain archive: %s.tar.xz\nDefault kernel tree: %s\n' "$archive_toolchain" "$kernel_directory"
-                fail 'Toolchain is not extracted. Run this module command without --check to extract it, then validate the matching kernel build inputs.'
-            fi
-            command -v tar >/dev/null 2>&1 || fail 'tar is required to extract the archived Linux toolchain.'
-            printf 'Extracting Linux toolchain: %s.tar.xz\n' "$archive_toolchain"
-            tar -xf "$archive_toolchain.tar.xz" -C "$archive_root"
-            toolchain_bin=$archive_toolchain/bin
+fi
+if [[ "$host" != msys && -z "$toolchain_bin" && ( -z "$prefix_set" || "$cross_prefix" == aarch64-none-linux-gnu- ) ]]; then
+    if [[ -d "$archive_toolchain" ]]; then
+        toolchain_bin=$archive_toolchain/bin
+    elif [[ -f "$archive_toolchain.tar.xz" ]]; then
+        if [[ "$check_only" == true ]]; then
+            printf 'Toolchain archive: %s.tar.xz\n' "$archive_toolchain"
+            fail 'Toolchain is not extracted. Verify and extract the toolchain with python3 -B tools/prepare_deps.py --component toolchain, or rerun this command without --check.'
         fi
+        command -v tar >/dev/null 2>&1 || fail 'tar is required to extract the archived Linux toolchain.'
+        printf 'Extracting Linux toolchain: %s.tar.xz\n' "$archive_toolchain"
+        tar -xf "$archive_toolchain.tar.xz" -C "$archive_root"
+        toolchain_bin=$archive_toolchain/bin
     fi
+fi
+if [[ "$target" == module ]]; then
     [[ -d "$kernel_directory" || "$kernel_directory" =~ ^[A-Za-z]:[/\\] ]] || fail "Kernel directory does not exist: $kernel_directory. Extract the matching linux-socfpga source archive or pass --kdir DIR."
 fi
 
@@ -203,7 +181,7 @@ fi
 selected_prefix=${compiler%gcc.exe}
 selected_prefix=${selected_prefix%gcc}
 
-if [[ "$target" == module && "$compiler" == *.exe ]]; then
+if [[ "$target" == module && "$host" != msys && "$compiler" == *.exe ]]; then
     fail 'Kernel modules require a Linux-hosted compiler and Linux kernel build tools. Select a Linux toolchain inside WSL with --toolchain-bin; adding .exe only handles Windows executable lookup.'
 fi
 if [[ "$host" == wsl && "$compiler" == *.exe ]]; then
@@ -239,13 +217,33 @@ if [[ "$target" == module ]]; then
     if [[ "$kernel_directory/.config" -nt "$kernel_directory/Module.symvers" ]]; then
         kernel_prepare=true
     fi
+    if [[ "$host" == msys && -s "$kernel_directory/.config" ]]; then
+        configured_compiler=$(sed -n 's/^CONFIG_CC_VERSION_TEXT="\(.*\)"$/\1/p' "$kernel_directory/.config")
+        current_compiler=${compiler_version%%$'\n'*}
+        current_compiler=${current_compiler//$'\r'/}
+        if [[ "$configured_compiler" != "$current_compiler" ]]; then
+            kernel_prepare=true
+            missing_inputs+=(compiler-version-changed)
+        fi
+    fi
     if [[ "$check_only" == true && "$kernel_prepare" == true ]]; then
         printf 'Kernel tree: %s\nInitial config: %s\nMissing inputs: %s\n' \
             "$kernel_directory" "${kernel_config:-not supplied}" "${missing_inputs[*]:-configuration newer than symbol file}"
         fail 'Kernel preparation is required. Run without --check to import the initial config if needed and build Image/modules before the driver.'
     fi
+    msys_make=()
+    if [[ "$host" == msys ]]; then
+        for required_tool in /usr/bin/gcc /usr/bin/python3 bison flex bc cmp cpio; do
+            command -v "$required_tool" >/dev/null 2>&1 ||
+                fail "Missing MSYS2 host tool: $required_tool. Run: pacman -S --needed gcc python make bison flex bc diffutils cpio openssl-devel"
+        done
+        msys_make=(HOSTCC=/usr/bin/gcc HOSTCXX=/usr/bin/g++)
+        patch_options=()
+        if [[ "$check_only" == true ]]; then patch_options+=(--check); fi
+        /usr/bin/python3 -B "$project_root/tools/prepare_msys_kernel.py" "$kernel_directory" "${patch_options[@]}"
+    fi
     if [[ "$check_only" == false ]]; then
-        kernel_make=("$make_command" -C "$kernel_directory" ARCH=arm64 "CROSS_COMPILE=$selected_prefix")
+        kernel_make=("$make_command" -C "$kernel_directory" ARCH=arm64 "CROSS_COMPILE=$selected_prefix" "${msys_make[@]}")
         kernel_identity=()
         if [[ "$kernel_prepare" == true ]]; then
             for required_tool in gcc bison flex bc; do
@@ -288,6 +286,10 @@ if [[ "$target" == module ]]; then
             [[ "$(cat -- "$kernel_directory/include/config/kernel.release")" != "$computed_kernel_release" ]]; then
             kernel_prepare=true
         fi
+        if [[ "$host" == msys ]]; then
+            # External-module builds do not rebuild fixdep after host patches.
+            "${kernel_make[@]}" scripts_basic
+        fi
         if [[ "$kernel_prepare" == true ]]; then
             printf 'Building target kernel prerequisites: %s (%s jobs)\n' "$computed_kernel_release" "$build_jobs"
             "${kernel_make[@]}" -j "$build_jobs" Image modules
@@ -311,6 +313,6 @@ if [[ "$target" == app ]]; then
     "$make_command" -B -C "$project_root/sw" "CC=\"$compiler\"" "CROSS_COMPILE=$selected_prefix"
     printf 'Application: %s/sw/run_fpga\n' "$project_root"
 else
-    "$make_command" -C "$project_root/sw" module "KDIR=$kernel_directory" ARCH=arm64 "CROSS_COMPILE=$selected_prefix" "${kernel_identity[@]}"
+    "$make_command" -C "$project_root/sw" module "KDIR=$kernel_directory" ARCH=arm64 "CROSS_COMPILE=$selected_prefix" "${kernel_identity[@]}" "${msys_make[@]}"
     printf 'Kernel module: %s/sw/kernel/cls_classifier64.ko\n' "$project_root"
 fi
